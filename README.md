@@ -127,19 +127,6 @@ To compile from the command line with `arduino-cli` instead:
 - The LCD is not cleared on every update. Only rows whose text changed are rewritten, and `pox.update()` is called between the two rows.
 - An I2C timeout (25 ms) prevents the sketch from hanging forever if the bus gets stuck.
 
-## Notes on Code Cleanup
-
-The original code extracted from the thesis appendix contained formatting issues caused by PDF conversion. The Arduino sketch in this repository is a rewrite of that code (not tested on hardware, see [Test Status](#test-status)), cleaned and improved by:
-
-- Fixing invalid syntax from PDF extraction
-- Adding proper initialization for the LCD and MAX30100 sensor
-- Adding error handling when the sensor is not detected
-- Adding Serial Monitor output
-- Improving code readability with helper functions
-- Adding comments and project structure for GitHub presentation
-- Restoring the I2C clock to 100 kHz after the sensor is initialized
-- Removing the repeated `lcd.clear()` and keeping the sensor sampled between LCD rows
-- Adding plausibility limits, a "no finger" timeout, sensor reconnection and an I2C timeout
 
 ## Limitations
 
