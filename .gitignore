@@ -9,6 +9,9 @@ Thumbs.db
 *.d
 *.bin
 
+# Arduino build folders
+build/
+
 # VS Code / editors
 .vscode/
 .idea/

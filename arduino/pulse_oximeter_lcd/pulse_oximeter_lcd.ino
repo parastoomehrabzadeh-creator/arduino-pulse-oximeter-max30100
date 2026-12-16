@@ -10,6 +10,11 @@
   the values on a 16x2 I2C LCD. It is based on a bachelor project prototype
   and has been cleaned for GitHub portfolio use.
 
+  Libraries (compiled with):
+  - MAX30100lib 1.2.1 (OXullo Intersecans)
+  - LiquidCrystal I2C 1.1.2 (Frank de Brabander)
+  - Wire (bundled with Arduino AVR Boards 1.8.8)
+
   Important:
   This is an educational prototype and is not intended for medical diagnosis,
   treatment, or clinical decision-making.
@@ -25,100 +30,226 @@
 #define LCD_COLUMNS 16
 #define LCD_ROWS 2
 
+// MAX30100lib sets the I2C clock to 400 kHz in pox.begin(). The PCF8574 chip
+// on common I2C LCD backpacks is specified for 100 kHz, so the clock is set
+// back to 100 kHz after the sensor has been initialized.
+#define I2C_CLOCK_HZ 100000UL
+// Release the bus instead of hanging forever if an I2C transfer gets stuck.
+#define I2C_TIMEOUT_US 25000UL
+
+// Sensor health check: the mode configuration register (0x06) must still hold
+// the SpO2 + heart rate mode (0x03) that pox.begin() writes. After a short power
+// loss the registers reset and the sensor sits idle while still answering on I2C.
+// The register, address and mode values come from MAX30100lib
+// (MAX30100_REG_MODE_CONFIGURATION, MAX30100_I2C_ADDRESS, MAX30100_MODE_SPO2_HR).
+#define MAX30100_MODE_MASK 0x07
+
+// Plausibility limits for displayed values. Outside these, "--" is shown.
+#define HR_MIN_BPM 30
+#define HR_MAX_BPM 220
+#define SPO2_MIN_PERCENT 1
+#define SPO2_MAX_PERCENT 100
+
+// If no beat is detected for this long, the "Place finger" prompt returns.
+#define NO_BEAT_TIMEOUT_MS 5000UL
+// Retry interval when the sensor is not found.
+#define SENSOR_RETRY_MS 3000UL
+
 LiquidCrystal_I2C lcd(LCD_I2C_ADDRESS, LCD_COLUMNS, LCD_ROWS);
 PulseOximeter pox;
 
 uint32_t lastReportTime = 0;
+uint32_t lastBeatTime = 0;
+bool beatSeen = false;
+
+// Last text written to each LCD row, so unchanged rows are not rewritten.
+char lcdRows[LCD_ROWS][LCD_COLUMNS + 1];
 
 // -------------------- Callback --------------------
 void onBeatDetected() {
+  lastBeatTime = millis();
+  beatSeen = true;
   Serial.println(F("Beat detected"));
 }
 
 // -------------------- LCD Helpers --------------------
-void showStartupMessage() {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(F("Pulse Oximeter"));
-  lcd.setCursor(0, 1);
-  lcd.print(F("Initializing..."));
-}
-
-void showSensorError() {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(F("MAX30100 ERROR"));
-  lcd.setCursor(0, 1);
-  lcd.print(F("Check wiring"));
-}
-
-void showPlaceFingerMessage() {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(F("Place finger"));
-  lcd.setCursor(0, 1);
-  lcd.print(F("on sensor"));
-}
-
-void printMeasurement(float heartRate, uint8_t spo2) {
-  lcd.clear();
-
-  lcd.setCursor(0, 0);
-  lcd.print(F("HR: "));
-  if (heartRate > 0.0) {
-    lcd.print(heartRate, 0);
-  } else {
-    lcd.print(F("--"));
+// Writes one full row (padded with spaces) only if its text changed.
+// No lcd.clear() is used, which avoids flicker and the 2 ms clear delay.
+void lcdWriteRow(uint8_t row, const char *text) {
+  char padded[LCD_COLUMNS + 1];
+  uint8_t i = 0;
+  for (; i < LCD_COLUMNS && text[i] != '\0'; ++i) {
+    padded[i] = text[i];
   }
-  lcd.print(F(" bpm"));
-
-  lcd.setCursor(0, 1);
-  lcd.print(F("SpO2: "));
-  if (spo2 > 0 && spo2 <= 100) {
-    lcd.print(spo2);
-  } else {
-    lcd.print(F("--"));
+  for (; i < LCD_COLUMNS; ++i) {
+    padded[i] = ' ';
   }
-  lcd.print(F(" %"));
+  padded[LCD_COLUMNS] = '\0';
+
+  if (strcmp(padded, lcdRows[row]) == 0) {
+    return;
+  }
+
+  lcd.setCursor(0, row);
+  lcd.print(padded);
+  strcpy(lcdRows[row], padded);
 }
 
-void printSerialMeasurement(float heartRate, uint8_t spo2) {
+void lcdShowMessage(const __FlashStringHelper *line0, const __FlashStringHelper *line1) {
+  char buffer[LCD_COLUMNS + 1];
+
+  strncpy_P(buffer, (const char *)line0, LCD_COLUMNS);
+  buffer[LCD_COLUMNS] = '\0';
+  lcdWriteRow(0, buffer);
+
+  strncpy_P(buffer, (const char *)line1, LCD_COLUMNS);
+  buffer[LCD_COLUMNS] = '\0';
+  lcdWriteRow(1, buffer);
+}
+
+// -------------------- Value Helpers --------------------
+bool isHeartRateValid(float heartRate) {
+  return heartRate >= HR_MIN_BPM && heartRate <= HR_MAX_BPM;
+}
+
+bool isSpO2Valid(uint8_t spo2) {
+  return spo2 >= SPO2_MIN_PERCENT && spo2 <= SPO2_MAX_PERCENT;
+}
+
+bool hasRecentBeat() {
+  return beatSeen && (millis() - lastBeatTime < NO_BEAT_TIMEOUT_MS);
+}
+
+// Writes the value right-aligned in 3 characters, or " --" when invalid.
+void formatValue(char *out, bool valid, int value) {
+  if (valid) {
+    snprintf(out, 4, "%3d", value);
+  } else {
+    strcpy(out, " --");
+  }
+}
+
+// -------------------- Output --------------------
+void showMeasurement(float heartRate, uint8_t spo2) {
+  char value[4];
+  char line[LCD_COLUMNS + 1];
+
+  // Round only after the range check, so an out-of-range float is never cast.
+  bool hrValid = isHeartRateValid(heartRate);
+  formatValue(value, hrValid, hrValid ? (int)(heartRate + 0.5) : 0);
+  snprintf(line, sizeof(line), "HR:   %s bpm", value);
+  lcdWriteRow(0, line);
+
+  // Keep sampling between the two LCD rows so the sensor FIFO is drained.
+  pox.update();
+
+  formatValue(value, isSpO2Valid(spo2), spo2);
+  snprintf(line, sizeof(line), "SpO2: %s %%", value);
+  lcdWriteRow(1, line);
+}
+
+void printSerialMeasurement(float heartRate, uint8_t spo2, bool fingerPrompt) {
   Serial.print(F("Heart rate: "));
-  Serial.print(heartRate);
+  if (!fingerPrompt && isHeartRateValid(heartRate)) {
+    Serial.print((int)(heartRate + 0.5));
+  } else {
+    Serial.print(F("--"));
+  }
+
   Serial.print(F(" bpm | SpO2: "));
-  Serial.print(spo2);
-  Serial.println(F(" %"));
+  if (!fingerPrompt && isSpO2Valid(spo2)) {
+    Serial.print(spo2);
+  } else {
+    Serial.print(F("--"));
+  }
+  Serial.print(F(" %"));
+
+  if (fingerPrompt) {
+    Serial.print(F(" | no beat for 5 s, place finger on sensor"));
+  }
+  Serial.println();
+}
+
+// -------------------- Sensor --------------------
+// Starts the sensor and restores this sketch's settings. Returns false if
+// the MAX30100 is not found.
+bool startSensor() {
+  bool started = pox.begin();
+
+  // pox.begin() calls Wire.begin() and sets 400 kHz before it checks the
+  // sensor, so restore our settings even when the sensor was not found.
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setWireTimeout(I2C_TIMEOUT_US, true);
+
+  if (!started) {
+    return false;
+  }
+
+  // LED current can be adjusted depending on sensor placement and signal quality.
+  pox.setIRLedCurrent(MAX30100_LED_CURR_7_6MA);
+  pox.setOnBeatDetectedCallback(onBeatDetected);
+
+  beatSeen = false;
+  return true;
+}
+
+// Retries until the sensor answers, keeping the error visible on the LCD.
+void startSensorWithRetry() {
+  while (!startSensor()) {
+    Serial.println(F("MAX30100 not found. Check wiring and power. Retrying..."));
+    lcdShowMessage(F("MAX30100 ERROR"), F("Check wiring"));
+    delay(SENSOR_RETRY_MS);
+  }
+  Serial.println(F("MAX30100 initialized successfully."));
+}
+
+// Reads one MAX30100 register. Returns false if the I2C transfer failed.
+bool readSensorRegister(uint8_t reg, uint8_t *value) {
+  Wire.beginTransmission(MAX30100_I2C_ADDRESS);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+  if (Wire.requestFrom((uint8_t)MAX30100_I2C_ADDRESS, (uint8_t)1) != 1) {
+    return false;
+  }
+  *value = Wire.read();
+  return true;
+}
+
+// True only if the sensor answers and is still in SpO2 + heart rate mode.
+bool isSensorRunning() {
+  uint8_t mode;
+  if (!readSensorRegister(MAX30100_REG_MODE_CONFIGURATION, &mode)) {
+    return false;
+  }
+  return (mode & MAX30100_MODE_MASK) == MAX30100_MODE_SPO2_HR;
 }
 
 // -------------------- Arduino Setup --------------------
 void setup() {
   Serial.begin(115200);
   Wire.begin();
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setWireTimeout(I2C_TIMEOUT_US, true);
 
   lcd.init();
   lcd.backlight();
-  showStartupMessage();
+  lcd.clear();  // once, at startup only
+  for (uint8_t row = 0; row < LCD_ROWS; ++row) {
+    memset(lcdRows[row], ' ', LCD_COLUMNS);
+    lcdRows[row][LCD_COLUMNS] = '\0';
+  }
+  lcdShowMessage(F("Pulse Oximeter"), F("Initializing..."));
 
+  // Startup splash. The sensor is not running yet, so no samples are lost.
   delay(2000);
 
-  if (!pox.begin()) {
-    Serial.println(F("MAX30100 initialization failed. Check wiring and power."));
-    showSensorError();
+  startSensorWithRetry();
 
-    // Keep the program alive so the error stays visible on LCD.
-    while (true) {
-      delay(1000);
-    }
-  }
-
-  Serial.println(F("MAX30100 initialized successfully."));
-
-  // LED current can be adjusted depending on sensor placement and signal quality.
-  pox.setIRLedCurrent(MAX30100_LED_CURR_7_6MA);
-  pox.setOnBeatDetectedCallback(onBeatDetected);
-
-  showPlaceFingerMessage();
-  delay(1500);
+  // No delay after this point: pox.update() must run as often as possible.
+  lcdShowMessage(F("Place finger"), F("on sensor"));
+  lastReportTime = millis();
 }
 
 // -------------------- Main Loop --------------------
@@ -126,13 +257,38 @@ void loop() {
   // This function must be called as often as possible.
   pox.update();
 
-  if (millis() - lastReportTime >= REPORTING_PERIOD_MS) {
-    float heartRate = pox.getHeartRate();
-    uint8_t spo2 = pox.getSpO2();
-
-    printMeasurement(heartRate, spo2);
-    printSerialMeasurement(heartRate, spo2);
-
-    lastReportTime = millis();
+  uint32_t now = millis();
+  if (now - lastReportTime < REPORTING_PERIOD_MS) {
+    return;
   }
+
+  // Fixed reporting grid without drift; resync after a long stall.
+  lastReportTime += REPORTING_PERIOD_MS;
+  if (now - lastReportTime >= REPORTING_PERIOD_MS) {
+    lastReportTime = now;
+  }
+
+  if (Wire.getWireTimeoutFlag()) {
+    Serial.println(F("Warning: I2C timeout, bus was reset."));
+    Wire.clearWireTimeoutFlag();
+  }
+
+  if (!isSensorRunning()) {
+    Serial.println(F("MAX30100 not responding or reset. Restarting sensor."));
+    startSensorWithRetry();
+    lcdShowMessage(F("Place finger"), F("on sensor"));
+    lastReportTime = millis();
+    return;
+  }
+
+  float heartRate = pox.getHeartRate();
+  uint8_t spo2 = pox.getSpO2();
+  bool fingerPrompt = !hasRecentBeat();
+
+  if (fingerPrompt) {
+    lcdShowMessage(F("Place finger"), F("on sensor"));
+  } else {
+    showMeasurement(heartRate, spo2);
+  }
+  printSerialMeasurement(heartRate, spo2, fingerPrompt);
 }
