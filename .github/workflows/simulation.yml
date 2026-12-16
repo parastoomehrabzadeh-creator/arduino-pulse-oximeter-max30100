@@ -1,0 +1,11 @@
+name: simulation
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: g++ -std=c++17 -I tests/simulation -o sim_test tests/simulation/test_sketch.cpp
+      - run: ./sim_test
